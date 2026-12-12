@@ -34,16 +34,22 @@ describe('CivicTrace focused backend tests', () => {
   });
 
   it('rejects unauthenticated report submission', async () => {
-    const res = await request(app).post('/api/reports').field('category', 'Pothole');
+    const res = await request(app)
+      .post('/api/reports')
+      .set('Origin', 'http://localhost:5173')
+      .field('category', 'Pothole');
     expect(res.status).toBe(401);
   });
 
   it('rejects invalid registration input before database access', async () => {
-    const res = await request(app).post('/api/auth/register').send({
-      name: 'A',
-      email: 'not-an-email',
-      password: 'short'
-    });
+    const res = await request(app)
+      .post('/api/auth/register')
+      .set('Origin', 'http://localhost:5173')
+      .send({
+        name: 'A',
+        email: 'not-an-email',
+        password: 'short'
+      });
     expect(res.status).toBe(400);
     expect(res.body.error.code).toBe('VALIDATION_ERROR');
   });
@@ -71,6 +77,42 @@ describe('CivicTrace focused backend tests', () => {
     const next = vi.fn();
     guard(req, res, next);
     expect(res.status).toHaveBeenCalledWith(403);
+  });
+
+  it('allows credentialed CORS only from configured frontend origins', async () => {
+    const originalOrigin = process.env.FRONTEND_ORIGIN;
+    process.env.FRONTEND_ORIGIN = 'https://civic-trace-3ct5.vercel.app';
+
+    const allowed = await request(app)
+      .options('/api/auth/register')
+      .set('Origin', 'https://civic-trace-3ct5.vercel.app')
+      .set('Access-Control-Request-Method', 'POST')
+      .set('Access-Control-Request-Headers', 'content-type');
+
+    expect(allowed.status).toBe(204);
+    expect(allowed.headers['access-control-allow-origin']).toBe('https://civic-trace-3ct5.vercel.app');
+    expect(allowed.headers['access-control-allow-credentials']).toBe('true');
+
+    const denied = await request(app)
+      .options('/api/auth/register')
+      .set('Origin', 'https://malicious.example')
+      .set('Access-Control-Request-Method', 'POST')
+      .set('Access-Control-Request-Headers', 'content-type');
+
+    expect(denied.status).toBe(200);
+    expect(denied.headers['access-control-allow-origin']).toBeUndefined();
+    expect(denied.headers['access-control-allow-credentials']).toBeUndefined();
+
+    process.env.FRONTEND_ORIGIN = originalOrigin;
+  });
+
+  it('requires an Origin header for state-changing requests', async () => {
+    const res = await request(app)
+      .post('/api/auth/register')
+      .send({ name: 'Test User', email: 'test@example.com', password: 'password123' });
+
+    expect(res.status).toBe(403);
+    expect(res.body.error.code).toBe('INVALID_ORIGIN');
   });
 
   it('returns public not-found JSON for unknown routes', async () => {
@@ -115,7 +157,10 @@ describe('CivicTrace focused backend tests', () => {
   });
 
   it('rejects unauthenticated observation submission', async () => {
-    const res = await request(app).post('/api/reports/1/observations').send({ action: 'seen_too' });
+    const res = await request(app)
+      .post('/api/reports/1/observations')
+      .set('Origin', 'http://localhost:5173')
+      .send({ action: 'seen_too' });
     expect(res.status).toBe(401);
   });
 

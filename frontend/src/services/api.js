@@ -1,5 +1,11 @@
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/+$/, '');
+
+function buildApiUrl(path) {
+  return `${API_BASE_URL}/${path.replace(/^\/+/, '')}`;
+}
+
 async function request(path, options = {}) {
-  const response = await fetch(path, {
+  const response = await fetch(buildApiUrl(path), {
     credentials: 'include',
     ...options,
     headers: options.body instanceof FormData ? options.headers : { 'Content-Type': 'application/json', ...options.headers }
@@ -47,3 +53,5 @@ export const api = {
       body: JSON.stringify(payload)
     })
 };
+
+export { buildApiUrl };
