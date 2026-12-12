@@ -347,6 +347,101 @@ describe('CivicTrace focused backend tests', () => {
     expect(mockConn.end).toHaveBeenCalledTimes(1);
   });
 
+  it('defines migration 003 with TiDB-safe ordered DDL and verified rerun checks', async () => {
+    const fs = require('fs/promises');
+    const path = require('path');
+    const migration = await fs.readFile(
+      path.resolve(process.cwd(), 'backend/migrations/003_lifecycle_and_links.sql'),
+      'utf8'
+    );
+
+    const expectedColumns = [
+      ['status', "ENUM('reported','repair_claimed','still_broken','community_confirmed_fixed') NOT NULL DEFAULT 'reported' AFTER longitude"],
+      ['confirmed_fixed_at', 'TIMESTAMP NULL AFTER status'],
+      ['withdrawn_at', 'TIMESTAMP NULL AFTER archived_at'],
+      ['withdrawn_by', 'BIGINT UNSIGNED NULL AFTER withdrawn_at'],
+      ['withdrawal_reason', 'VARCHAR(255) NULL AFTER withdrawn_by'],
+      ['hidden_reason', 'VARCHAR(255) NULL AFTER hidden_at'],
+      ['created_by', 'BIGINT UNSIGNED NULL AFTER review_status'],
+      ['reviewed_by', 'BIGINT UNSIGNED NULL AFTER created_by'],
+      ['reviewed_at', 'TIMESTAMP NULL AFTER reviewed_by']
+    ];
+
+    for (const [column, definition] of expectedColumns) {
+      expect(migration).toContain(
+        `ADD COLUMN IF NOT EXISTS ${column} ${definition}`
+      );
+      expect(migration).toContain(
+        `WHEN @${column}_exists = 0 THEN`
+      );
+      expect(migration).toContain(
+        `WHEN @${column}_matches = 1 THEN 'SELECT 1'`
+      );
+      expect(migration).toContain(
+        `ALTER TABLE ${column === 'created_by' || column === 'reviewed_by' || column === 'reviewed_at' ? 'report_links' : 'reports'} ADD COLUMN ${column} ${definition}`
+      );
+    }
+
+    expect(migration).toContain(
+      'ADD INDEX IF NOT EXISTS idx_reports_status_visible (domain, status, is_hidden, withdrawn_at)'
+    );
+    expect(migration).toContain(
+      "GROUP_CONCAT(column_name ORDER BY seq_in_index SEPARATOR ',') =\n      'domain,status,is_hidden,withdrawn_at'"
+    );
+
+    const foreignKeys = [
+      ['reports_withdrawn_by_fk', 'reports', 'fk_reports_withdrawn_by', 'withdrawn_by'],
+      ['links_created_by_fk', 'report_links', 'fk_links_created_by', 'created_by'],
+      ['links_reviewed_by_fk', 'report_links', 'fk_links_reviewed_by', 'reviewed_by']
+    ];
+
+    for (const [variable, table, constraint, column] of foreignKeys) {
+      expect(migration).toContain(
+        `AND constraint_name = '${constraint}'`
+      );
+      expect(migration).toContain(
+        `WHEN @${variable}_exists = 0 THEN`
+      );
+      expect(migration).toContain(
+        `ALTER TABLE ${table} ADD CONSTRAINT ${constraint} FOREIGN KEY (${column}) REFERENCES users(id)`
+      );
+      expect(migration).not.toContain(
+        `ADD CONSTRAINT ${constraint} FOREIGN KEY IF NOT EXISTS`
+      );
+    }
+
+    expect(migration).not.toMatch(/ADD (?:CONSTRAINT|FOREIGN KEY) IF NOT EXISTS/i);
+    expect(migration).toContain(
+      "WHEN 'confirmed_fixed' THEN 'community_confirmed_fixed'"
+    );
+    expect(migration).toContain(
+      "WHERE r.status = 'community_confirmed_fixed'"
+    );
+
+    const orderedMarkers = [
+      'ADD COLUMN IF NOT EXISTS status',
+      'ADD COLUMN IF NOT EXISTS confirmed_fixed_at',
+      'ADD COLUMN IF NOT EXISTS withdrawn_at',
+      'ADD COLUMN IF NOT EXISTS withdrawn_by',
+      'ADD COLUMN IF NOT EXISTS withdrawal_reason',
+      'ADD COLUMN IF NOT EXISTS hidden_reason',
+      'ADD INDEX IF NOT EXISTS idx_reports_status_visible',
+      'ADD CONSTRAINT fk_reports_withdrawn_by',
+      'ADD COLUMN IF NOT EXISTS created_by',
+      'ADD COLUMN IF NOT EXISTS reviewed_by',
+      'ADD COLUMN IF NOT EXISTS reviewed_at',
+      'ADD CONSTRAINT fk_links_created_by',
+      'ADD CONSTRAINT fk_links_reviewed_by',
+      'UPDATE reports r'
+    ];
+    let previousPosition = -1;
+    for (const marker of orderedMarkers) {
+      const position = migration.indexOf(marker);
+      expect(position).toBeGreaterThan(previousPosition);
+      previousPosition = position;
+    }
+  });
+
   it('configures MySQLStore session-store and its underlying pool with TLS when DB_SSL=true and omits it when false or unset', async () => {
     const mysql = require('mysql2/promise');
     const appInstance = require('../src/app.js');
