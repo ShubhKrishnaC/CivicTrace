@@ -502,7 +502,7 @@ describe('CivicTrace focused backend tests', () => {
     const sslStoreConfig = appInstance.buildSessionStoreConfig({ ...baseEnv, DB_SSL: ' TRUE ' });
     expect(sslStoreConfig.ssl).toEqual({ minVersion: 'TLSv1.2' });
     expect(sslStoreConfig.createDatabaseTable).toBe(true);
-    expect(sslStoreConfig.clearExpired).toBe(true);
+    expect(sslStoreConfig.clearExpired).toBe(false);
 
     const falseStoreConfig = appInstance.buildSessionStoreConfig({ ...baseEnv, DB_SSL: 'false' });
     const unsetStoreConfig = appInstance.buildSessionStoreConfig(baseEnv);
@@ -521,7 +521,11 @@ describe('CivicTrace focused backend tests', () => {
         host: baseEnv.DB_HOST,
         port: 4000,
         database: 'civictrace',
-        ssl: { minVersion: 'TLSv1.2' }
+        ssl: { minVersion: 'TLSv1.2' },
+        waitForConnections: true,
+        connectionLimit: 5,
+        maxIdle: 2,
+        idleTimeout: 60_000
       })
     );
     await tlsStore.close();
@@ -530,5 +534,254 @@ describe('CivicTrace focused backend tests', () => {
     const lastCallArg = createPoolSpy.mock.calls.at(-1)[0];
     expect(lastCallArg.ssl).toBeUndefined();
     await localStore.close();
+  });
+
+  it('catches expired-session cleanup failures and continues retrying', async () => {
+    const appInstance = require('../src/app.js');
+    const cleanup = vi.fn()
+      .mockRejectedValueOnce(Object.assign(new Error('connection lost'), { code: 'PROTOCOL_CONNECTION_LOST' }))
+      .mockResolvedValueOnce();
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.useFakeTimers();
+
+    const timer = appInstance.scheduleSessionCleanup({ clearExpiredSessions: cleanup }, 1000);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(cleanup).toHaveBeenCalledTimes(1);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('session_expiration_cleanup_failed'));
+
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(cleanup).toHaveBeenCalledTimes(2);
+
+    clearInterval(timer);
+    vi.useRealTimers();
+  });
+
+  it('reuses the session pool after a transient store query failure', async () => {
+    const mysql = require('mysql2/promise');
+    const appInstance = require('../src/app.js');
+    const disconnect = Object.assign(new Error('connection lost'), {
+      code: 'PROTOCOL_CONNECTION_LOST',
+      fatal: true
+    });
+    let failSessionRead = true;
+    const sessionPool = {
+      query: vi.fn((sql, params, callback) => {
+        if (typeof params === 'function') callback = params;
+        if (sql.includes('CREATE TABLE')) {
+          callback(null, { affectedRows: 0 }, []);
+        } else if (failSessionRead) {
+          failSessionRead = false;
+          callback(disconnect);
+        } else {
+          callback(null, [{
+            data: JSON.stringify({ user: { id: 7 } }),
+            expires: Math.round(Date.now() / 1000) + 3600
+          }], []);
+        }
+      }),
+      end: vi.fn(async () => {})
+    };
+    vi.spyOn(mysql, 'createPool').mockReturnValueOnce(sessionPool);
+
+    const store = appInstance.createSessionStore({
+      DB_HOST: '127.0.0.1',
+      DB_PORT: '4000',
+      DB_USER: 'test',
+      DB_PASSWORD: 'test',
+      DB_NAME: 'test'
+    });
+
+    await store.onReady();
+    await expect(store.get('session-id')).rejects.toMatchObject({
+      code: 'PROTOCOL_CONNECTION_LOST'
+    });
+    await expect(store.get('session-id')).resolves.toMatchObject({
+      user: { id: 7 }
+    });
+
+    expect(mysql.createPool).toHaveBeenCalledTimes(1);
+    await store.close();
+    expect(sessionPool.end).toHaveBeenCalledTimes(1);
+  });
+
+  it('waits for in-flight session cleanup before closing its pool', async () => {
+    const mysql = require('mysql2/promise');
+    const appInstance = require('../src/app.js');
+    let finishCleanup;
+    const cleanupPending = new Promise((resolve, reject) => {
+      finishCleanup = { resolve, reject };
+    });
+    const sessionPool = {
+      query: vi.fn((sql, params, callback) => callback(null, [], [])),
+      end: vi.fn(async () => {})
+    };
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(mysql, 'createPool').mockReturnValueOnce(sessionPool);
+    vi.useFakeTimers();
+
+    try {
+      const store = appInstance.createSessionStore({
+        DB_HOST: '127.0.0.1',
+        DB_PORT: '4000',
+        DB_USER: 'test',
+        DB_PASSWORD: 'test',
+        DB_NAME: 'test'
+      });
+      await store.onReady();
+      const cleanup = vi.spyOn(store, 'clearExpiredSessions').mockReturnValue(cleanupPending);
+
+      await vi.advanceTimersByTimeAsync(15 * 60 * 1000);
+      expect(cleanup).toHaveBeenCalledTimes(1);
+
+      const closing = store.close();
+      await Promise.resolve();
+      expect(sessionPool.end).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(15 * 60 * 1000);
+      expect(cleanup).toHaveBeenCalledTimes(1);
+
+      finishCleanup.reject(Object.assign(new Error('temporary cleanup failure'), {
+        code: 'PROTOCOL_CONNECTION_LOST'
+      }));
+      await closing;
+
+      expect(sessionPool.end).toHaveBeenCalledTimes(1);
+      expect(log).toHaveBeenCalledWith(
+        expect.stringContaining('session_expiration_cleanup_failed')
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('makes repeated shutdown signals share one graceful shutdown', async () => {
+    const { EventEmitter } = require('events');
+    const { createServerLifecycle } = require('../src/server.js');
+    const processInstance = new EventEmitter();
+    processInstance.exit = vi.fn();
+    let finishServerClose;
+    const server = {
+      close: vi.fn(callback => { finishServerClose = callback; }),
+      closeAllConnections: vi.fn()
+    };
+    const appInstance = {
+      sessionStoreReady: vi.fn(async () => {}),
+      listen: vi.fn(() => server),
+      closeSessionStore: vi.fn(async () => {})
+    };
+    const databasePool = {
+      query: vi.fn(async () => [[]]),
+      end: vi.fn(async () => {})
+    };
+    const lifecycle = createServerLifecycle({
+      appInstance,
+      databasePool,
+      processInstance,
+      shutdownTimeoutMs: 1000,
+      logger: { log: vi.fn(), error: vi.fn() }
+    });
+
+    await lifecycle.start();
+    processInstance.emit('SIGTERM');
+    processInstance.emit('SIGTERM');
+    processInstance.emit('SIGINT');
+    expect(server.close).toHaveBeenCalledTimes(1);
+
+    finishServerClose();
+    await lifecycle.shutdown('SIGINT');
+
+    expect(appInstance.closeSessionStore).toHaveBeenCalledTimes(1);
+    expect(databasePool.end).toHaveBeenCalledTimes(1);
+    expect(processInstance.exit).not.toHaveBeenCalled();
+    expect(processInstance.listenerCount('SIGTERM')).toBe(0);
+    expect(processInstance.listenerCount('SIGINT')).toBe(0);
+  });
+
+  it('closes resources once and never listens when shutdown races startup failure', async () => {
+    const { EventEmitter } = require('events');
+    const { createServerLifecycle } = require('../src/server.js');
+    const processInstance = new EventEmitter();
+    processInstance.exit = vi.fn();
+    let rejectDatabaseReady;
+    let resolveSessionReady;
+    const databaseReady = new Promise((resolve, reject) => {
+      rejectDatabaseReady = reject;
+    });
+    const sessionReady = new Promise(resolve => {
+      resolveSessionReady = resolve;
+    });
+    const appInstance = {
+      sessionStoreReady: vi.fn(() => sessionReady),
+      listen: vi.fn(),
+      closeSessionStore: vi.fn(async () => {})
+    };
+    const databasePool = {
+      query: vi.fn(() => databaseReady),
+      end: vi.fn(async () => {})
+    };
+    const lifecycle = createServerLifecycle({
+      appInstance,
+      databasePool,
+      processInstance,
+      logger: { log: vi.fn(), error: vi.fn() }
+    });
+
+    const startup = lifecycle.start();
+    const shuttingDown = lifecycle.shutdown('SIGTERM');
+    await shuttingDown;
+    rejectDatabaseReady(new Error('startup connection failed'));
+    resolveSessionReady();
+    await expect(startup).rejects.toThrow('startup connection failed');
+
+    expect(appInstance.listen).not.toHaveBeenCalled();
+    expect(appInstance.closeSessionStore).toHaveBeenCalledTimes(1);
+    expect(databasePool.end).toHaveBeenCalledTimes(1);
+  });
+
+  it('forces shutdown after the configured deadline', async () => {
+    const { EventEmitter } = require('events');
+    const { createServerLifecycle } = require('../src/server.js');
+    const processInstance = new EventEmitter();
+    processInstance.exit = vi.fn();
+    const server = {
+      close: vi.fn(),
+      closeAllConnections: vi.fn()
+    };
+    const appInstance = {
+      sessionStoreReady: vi.fn(async () => {}),
+      listen: vi.fn(() => server),
+      closeSessionStore: vi.fn(async () => {})
+    };
+    const databasePool = {
+      query: vi.fn(async () => [[]]),
+      end: vi.fn(async () => {})
+    };
+    const logger = { log: vi.fn(), error: vi.fn() };
+    const lifecycle = createServerLifecycle({
+      appInstance,
+      databasePool,
+      processInstance,
+      shutdownTimeoutMs: 50,
+      forceExitGraceMs: 10,
+      logger
+    });
+    vi.useFakeTimers();
+
+    try {
+      await lifecycle.start();
+      const shutdown = lifecycle.shutdown('SIGTERM');
+      await vi.advanceTimersByTimeAsync(50);
+      await vi.advanceTimersByTimeAsync(10);
+      await shutdown;
+
+      expect(server.closeAllConnections).toHaveBeenCalledTimes(1);
+      expect(appInstance.closeSessionStore).toHaveBeenCalledTimes(1);
+      expect(databasePool.end).toHaveBeenCalledTimes(1);
+      expect(logger.error).toHaveBeenCalledWith(
+        expect.stringContaining('Shutdown deadline of 50ms expired')
+      );
+      expect(processInstance.exit).toHaveBeenCalledWith(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
