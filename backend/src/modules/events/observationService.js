@@ -16,8 +16,22 @@ function getResolutionRule() {
   return { minConfirmations, minPercent };
 }
 
+function logTransactionCleanupFailure(event, error) {
+  const code = typeof error?.code === 'string' && /^[A-Za-z0-9_]+$/.test(error.code)
+    ? error.code
+    : undefined;
+  console.error(JSON.stringify({
+    level: 'error',
+    event,
+    code
+  }));
+}
+
 async function recordObservation({ reportId, userId, action, note = '' }, files = []) {
   const connection = await pool.getConnection();
+  let committed = false;
+  let operationError;
+  let destroyConnection = false;
   try {
     await connection.beginTransaction();
 
@@ -43,8 +57,8 @@ async function recordObservation({ reportId, userId, action, note = '' }, files 
       const eventId = eventResult.insertId;
       for (const file of files) {
         await connection.execute(
-          'INSERT INTO report_media (report_id, event_id, image_url) VALUES (?, ?, ?)',
-          [reportId, eventId, file.url]
+          'INSERT INTO report_media (report_id, event_id, image_url, public_id) VALUES (?, ?, ?, ?)',
+          [reportId, eventId, file.url, file.publicId]
         );
       }
     } else {
@@ -144,12 +158,41 @@ async function recordObservation({ reportId, userId, action, note = '' }, files 
     );
 
     await connection.commit();
-    return getReport(reportId, userId);
+    committed = true;
   } catch (err) {
-    await connection.rollback();
+    operationError = err;
+    if (!committed) {
+      try {
+        await connection.rollback();
+      } catch (rollbackError) {
+        destroyConnection = true;
+        logTransactionCleanupFailure('observation_transaction_rollback_failed', rollbackError);
+      }
+    }
+  }
+  try {
+    if (destroyConnection) connection.destroy();
+    else connection.release();
+  } catch (cleanupError) {
+    if (!operationError) operationError = cleanupError;
+    else {
+      logTransactionCleanupFailure(
+        destroyConnection
+          ? 'observation_connection_destroy_failed'
+          : 'observation_connection_release_failed',
+        cleanupError
+      );
+    }
+  }
+  if (operationError) {
+    if (committed) operationError.mediaPersisted = true;
+    throw operationError;
+  }
+  try {
+    return await getReport(reportId, userId);
+  } catch (err) {
+    err.mediaPersisted = true;
     throw err;
-  } finally {
-    connection.release();
   }
 }
 

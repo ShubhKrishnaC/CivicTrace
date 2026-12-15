@@ -31,6 +31,9 @@ import {
   getStatusMeta,
 } from '../utils/reports';
 
+const MAX_PHOTO_BYTES = 5 * 1024 * 1024;
+const ALLOWED_PHOTO_MIME = ['image/jpeg', 'image/png', 'image/webp'];
+
 const STANCE_ACTIONS = [
   {
     key: 'seen_too',
@@ -80,6 +83,7 @@ export default function ReportDetails() {
 
   const [photoFormOpen, setPhotoFormOpen] = useState(false);
   const [photoFiles, setPhotoFiles] = useState([]);
+  const [photoFileError, setPhotoFileError] = useState('');
   const [photoNote, setPhotoNote] = useState('');
 
   const [lightboxState, setLightboxState] = useState(null);
@@ -146,11 +150,30 @@ export default function ReportDetails() {
 
   const handlePhotoFiles = e => {
     const incoming = Array.from(e.target.files || []);
-    setPhotoFiles(prev => [...prev, ...incoming].slice(0, 5));
     e.target.value = '';
+    setPhotoFileError('');
+
+    const valid = [];
+    for (const file of incoming) {
+      if (!ALLOWED_PHOTO_MIME.includes(file.type)) {
+        setPhotoFileError('Only JPEG, PNG, and WebP photographs are supported.');
+        continue;
+      }
+      if (file.size > MAX_PHOTO_BYTES) {
+        setPhotoFileError('Each photograph must be 5 MB or smaller.');
+        continue;
+      }
+      valid.push(file);
+    }
+
+    if (photoFiles.length + valid.length > 5) {
+      setPhotoFileError('Maximum 5 photographs per update.');
+    }
+    setPhotoFiles(prev => [...prev, ...valid].slice(0, 5));
   };
 
   const removePhotoFile = index => {
+    setPhotoFileError('');
     setPhotoFiles(prev => prev.filter((_, idx) => idx !== index));
   };
 
@@ -170,6 +193,7 @@ export default function ReportDetails() {
       const { report: updated } = await api.submitObservation(id, fd);
       setReport(updated);
       setPhotoFiles([]);
+      setPhotoFileError('');
       setPhotoNote('');
       setPhotoFormOpen(false);
       setObsNotice('Photo update added to the issue timeline.');
@@ -561,7 +585,7 @@ export default function ReportDetails() {
                   <label className="grid cursor-pointer place-items-center rounded-xl border border-dashed border-white/20 bg-[#161c26]/60 p-5 text-slate-400 transition hover:border-[#e79f43]/60 hover:text-slate-200">
                     <Upload size={20} className="text-[#e79f43]" />
                     <span className="mt-1.5 text-xs font-medium">
-                      Select 1–5 JPEG, PNG, or WebP photos (max 8 MB each)
+                      Select 1–5 JPEG, PNG, or WebP photos (max 5 MB each)
                     </span>
                     <input
                       type="file"
@@ -571,6 +595,12 @@ export default function ReportDetails() {
                       onChange={handlePhotoFiles}
                     />
                   </label>
+
+                  {photoFileError && (
+                    <p role="alert" className="text-xs text-amber-300">
+                      {photoFileError}
+                    </p>
+                  )}
 
                   {photoPreviews.length > 0 && (
                     <div className="grid grid-cols-3 gap-2 sm:grid-cols-5">

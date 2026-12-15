@@ -2,8 +2,8 @@ const express = require('express');
 const { z } = require('zod');
 const rateLimit = require('express-rate-limit');
 const { requireAuth, requireRole } = require('../../middleware/auth');
-const { upload, processImage } = require('../media/upload');
-const storage = require('../media/storage');
+const { upload } = require('../media/upload');
+const { uploadAndPersist } = require('../media/uploadWorkflow');
 const reports = require('./reportService');
 const observationRoutes = require('../events/observationRoutes');
 
@@ -35,7 +35,6 @@ const moderateSchema = z.object({
 router.use('/:id/observations', observationRoutes);
 
 router.post('/', requireAuth, reportLimit, upload.array('photos', 5), async (req, res, next) => {
-  const saved = [];
   try {
     const parsed = createSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -46,18 +45,15 @@ router.post('/', requireAuth, reportLimit, upload.array('photos', 5), async (req
       const err = new Error('At least one photograph is required');
       err.status = 400; err.code = 'VALIDATION_ERROR'; throw err;
     }
-    for (const file of req.files) {
-      const image = await processImage(file.buffer);
-      const url = await storage.save(image.processed, image.filename);
-      saved.push({ url });
-    }
-    const report = await reports.createReport(
-      { ...parsed.data, userId: req.session.user.id, domain: 'civic' },
-      saved
+    const report = await uploadAndPersist(
+      req.files,
+      assets => reports.createReport(
+        { ...parsed.data, userId: req.session.user.id, domain: 'civic' },
+        assets
+      )
     );
     res.status(201).json({ success: true, data: { report } });
   } catch (err) {
-    await Promise.all(saved.map(file => storage.remove(file.url)));
     next(err);
   }
 });

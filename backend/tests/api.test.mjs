@@ -4,6 +4,9 @@ import request from 'supertest';
 import bcrypt from 'bcryptjs';
 
 const require = createRequire(import.meta.url);
+const cloudinary = require('cloudinary').v2;
+const express = require('express');
+const sharp = require('sharp');
 
 process.env.NODE_ENV = 'test';
 process.env.DB_USER = 'test';
@@ -11,6 +14,31 @@ process.env.DB_PASSWORD = 'test';
 process.env.DB_NAME = 'test';
 process.env.FRONTEND_ORIGIN = 'http://localhost:5173';
 process.env.SESSION_SECRET = 'vitest-only-session-secret';
+
+async function createValidImageBuffer() {
+  return sharp({
+    create: { width: 1, height: 1, channels: 3, background: '#123456' }
+  }).png().toBuffer();
+}
+
+function mockCloudinaryUploadResults(results) {
+  let index = 0;
+  return vi.spyOn(cloudinary.uploader, 'upload_stream')
+    .mockImplementation((options, callback) => {
+      const current = results[index++];
+      queueMicrotask(() => {
+        if (current instanceof Error) {
+          callback(current);
+        } else {
+          callback(null, current || {
+            secure_url: `https://res.cloudinary.com/test/image/upload/${options.folder}/${options.public_id}.webp`,
+            public_id: `${options.folder}/${options.public_id}`
+          });
+        }
+      });
+      return { end: vi.fn() };
+    });
+}
 
 vi.mock('../src/config/database', () => ({
   default: {
@@ -31,6 +59,7 @@ describe('CivicTrace focused backend tests', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
   });
 
   it('rejects unauthenticated report submission', async () => {
@@ -144,6 +173,424 @@ describe('CivicTrace focused backend tests', () => {
     await expect(mod.processImage(Buffer.from('not an image'))).rejects.toMatchObject({ code: 'INVALID_IMAGE' });
   });
 
+  it('limits uploaded image files to 5 MB', async () => {
+    const { upload } = require('../src/modules/media/upload.js');
+    const { errorHandler } = require('../src/middleware/error.js');
+    const uploadApp = express();
+    uploadApp.post('/upload', upload.array('photos', 5), (req, res) => res.sendStatus(204));
+    uploadApp.use(errorHandler);
+
+    const res = await request(uploadApp)
+      .post('/upload')
+      .attach('photos', Buffer.alloc(5 * 1024 * 1024 + 1), 'large.jpg');
+
+    expect(res.status).toBe(400);
+    expect(res.body.error.code).toBe('LIMIT_FILE_SIZE');
+  });
+
+  it('saves processed images to Cloudinary and returns its secure URL and public ID', async () => {
+    vi.stubEnv('CLOUDINARY_CLOUD_NAME', 'test-cloud');
+    vi.stubEnv('CLOUDINARY_API_KEY', 'test-key');
+    vi.stubEnv('CLOUDINARY_API_SECRET', 'test-secret');
+
+    const uploaded = {
+      secure_url: 'https://res.cloudinary.com/test-cloud/image/upload/civictrace/image.webp',
+      public_id: 'civictrace/image'
+    };
+    const stream = { end: vi.fn() };
+    const uploadStream = vi.spyOn(cloudinary.uploader, 'upload_stream')
+      .mockImplementation((options, callback) => {
+        queueMicrotask(() => callback(null, uploaded));
+        return stream;
+      });
+
+    const storage = require('../src/modules/media/storage.js');
+    const result = await storage.save(Buffer.from('processed image'), 'image.webp');
+
+    expect(uploadStream).toHaveBeenCalledWith(
+      { folder: 'civictrace', public_id: 'image', resource_type: 'image' },
+      expect.any(Function)
+    );
+    expect(stream.end).toHaveBeenCalledWith(Buffer.from('processed image'));
+    expect(result).toEqual({ url: uploaded.secure_url, publicId: uploaded.public_id });
+  });
+
+  it('does not persist a report when Cloudinary upload fails', async () => {
+    vi.stubEnv('CLOUDINARY_CLOUD_NAME', 'test-cloud');
+    vi.stubEnv('CLOUDINARY_API_KEY', 'test-key');
+    vi.stubEnv('CLOUDINARY_API_SECRET', 'test-secret');
+
+    const uploaded = {
+      secure_url: 'https://res.cloudinary.com/test-cloud/image/upload/civictrace/image.webp',
+      public_id: 'civictrace/image'
+    };
+    let uploadCount = 0;
+    vi.spyOn(cloudinary.uploader, 'upload_stream').mockImplementation((options, callback) => {
+      const currentUpload = ++uploadCount;
+      queueMicrotask(() => {
+        if (currentUpload === 1) callback(null, uploaded);
+        else callback(new Error('private Cloudinary error'));
+      });
+      return { end: vi.fn() };
+    });
+    const destroy = vi.spyOn(cloudinary.uploader, 'destroy')
+      .mockResolvedValue({ result: 'ok' });
+    const persist = vi.fn();
+    const image = await createValidImageBuffer();
+    const { uploadAndPersist } = require('../src/modules/media/uploadWorkflow.js');
+
+    await expect(uploadAndPersist([{ buffer: image }, { buffer: image }], persist)).rejects.toMatchObject({
+      code: 'CLOUDINARY_UPLOAD_FAILED'
+    });
+    expect(persist).not.toHaveBeenCalled();
+    expect(destroy).toHaveBeenCalledWith('civictrace/image', {
+      resource_type: 'image',
+      invalidate: true
+    });
+  });
+
+  it('deletes Cloudinary assets when the database persistence callback fails', async () => {
+    vi.stubEnv('CLOUDINARY_CLOUD_NAME', 'test-cloud');
+    vi.stubEnv('CLOUDINARY_API_KEY', 'test-key');
+    vi.stubEnv('CLOUDINARY_API_SECRET', 'test-secret');
+
+    const uploaded = {
+      secure_url: 'https://res.cloudinary.com/test-cloud/image/upload/civictrace/image.webp',
+      public_id: 'civictrace/image'
+    };
+    vi.spyOn(cloudinary.uploader, 'upload_stream').mockImplementation((options, callback) => {
+      queueMicrotask(() => callback(null, uploaded));
+      return { end: vi.fn() };
+    });
+    const destroy = vi.spyOn(cloudinary.uploader, 'destroy')
+      .mockResolvedValue({ result: 'ok' });
+    const image = await createValidImageBuffer();
+    const { uploadAndPersist } = require('../src/modules/media/uploadWorkflow.js');
+
+    await expect(
+      uploadAndPersist([{ buffer: image }], async () => {
+        throw new Error('database insert failed');
+      })
+    ).rejects.toThrow('database insert failed');
+
+    expect(destroy).toHaveBeenCalledWith('civictrace/image', {
+      resource_type: 'image',
+      invalidate: true
+    });
+  });
+
+  it('preserves the persistence error when Cloudinary cleanup fails', async () => {
+    vi.stubEnv('CLOUDINARY_CLOUD_NAME', 'test-cloud');
+    vi.stubEnv('CLOUDINARY_API_KEY', 'test-key');
+    vi.stubEnv('CLOUDINARY_API_SECRET', 'test-secret');
+
+    mockCloudinaryUploadResults([undefined]);
+    vi.spyOn(cloudinary.uploader, 'destroy')
+      .mockRejectedValue(new Error('private cleanup failure'));
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const image = await createValidImageBuffer();
+    const persistenceError = new Error('database insert failed');
+    const { uploadAndPersist } = require('../src/modules/media/uploadWorkflow.js');
+
+    await expect(uploadAndPersist([{ buffer: image }], async () => {
+      throw persistenceError;
+    })).rejects.toBe(persistenceError);
+
+    expect(log).toHaveBeenCalledWith(JSON.stringify({
+      level: 'error',
+      event: 'cloudinary_asset_cleanup_failed',
+      code: 'CLOUDINARY_DELETE_FAILED'
+    }));
+    expect(log.mock.calls[0][0]).not.toContain('private cleanup failure');
+  });
+
+  it('cleans up both successful uploads if a later observation photo upload fails', async () => {
+    vi.stubEnv('CLOUDINARY_CLOUD_NAME', 'test-cloud');
+    vi.stubEnv('CLOUDINARY_API_KEY', 'test-key');
+    vi.stubEnv('CLOUDINARY_API_SECRET', 'test-secret');
+
+    mockCloudinaryUploadResults([
+      undefined,
+      undefined,
+      new Error('private Cloudinary error')
+    ]);
+    const destroy = vi.spyOn(cloudinary.uploader, 'destroy')
+      .mockResolvedValue({ result: 'ok' });
+    const image = await createValidImageBuffer();
+    const persistObservation = vi.fn();
+    const { uploadAndPersist } = require('../src/modules/media/uploadWorkflow.js');
+
+    await expect(uploadAndPersist(
+      [{ buffer: image }, { buffer: image }, { buffer: image }],
+      persistObservation
+    )).rejects.toMatchObject({ code: 'CLOUDINARY_UPLOAD_FAILED' });
+
+    expect(persistObservation).not.toHaveBeenCalled();
+    expect(destroy).toHaveBeenCalledTimes(2);
+    expect(destroy).toHaveBeenCalledWith(expect.stringMatching(/^civictrace\//), {
+      resource_type: 'image',
+      invalidate: true
+    });
+  });
+
+  it('cleans up an incomplete Cloudinary success response when it includes a public ID', async () => {
+    vi.stubEnv('CLOUDINARY_CLOUD_NAME', 'test-cloud');
+    vi.stubEnv('CLOUDINARY_API_KEY', 'test-key');
+    vi.stubEnv('CLOUDINARY_API_SECRET', 'test-secret');
+
+    mockCloudinaryUploadResults([{ public_id: 'civictrace/orphan' }]);
+    const destroy = vi.spyOn(cloudinary.uploader, 'destroy')
+      .mockResolvedValue({ result: 'ok' });
+    const storage = require('../src/modules/media/storage.js');
+
+    await expect(storage.save(Buffer.from('image'), 'orphan.webp')).rejects.toMatchObject({
+      code: 'CLOUDINARY_UPLOAD_FAILED'
+    });
+    expect(destroy).toHaveBeenCalledWith('civictrace/orphan', {
+      resource_type: 'image',
+      invalidate: true
+    });
+  });
+
+  it('logs a sanitized reconciliation warning for an incomplete Cloudinary response without an ID', async () => {
+    vi.stubEnv('CLOUDINARY_CLOUD_NAME', 'test-cloud');
+    vi.stubEnv('CLOUDINARY_API_KEY', 'test-key');
+    vi.stubEnv('CLOUDINARY_API_SECRET', 'test-secret');
+
+    mockCloudinaryUploadResults([{ secure_url: 'https://private-url.example/private' }]);
+    const destroy = vi.spyOn(cloudinary.uploader, 'destroy');
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const storage = require('../src/modules/media/storage.js');
+
+    await expect(storage.save(Buffer.from('image'), 'unknown.webp')).rejects.toMatchObject({
+      code: 'CLOUDINARY_UPLOAD_FAILED'
+    });
+    expect(destroy).not.toHaveBeenCalled();
+    expect(warning).toHaveBeenCalledWith(JSON.stringify({
+      level: 'warn',
+      event: 'cloudinary_incomplete_upload_requires_reconciliation'
+    }));
+    expect(warning.mock.calls[0][0]).not.toContain('private-url');
+  });
+
+  it('does not delete report assets when the post-commit response query fails', async () => {
+    vi.stubEnv('CLOUDINARY_CLOUD_NAME', 'test-cloud');
+    vi.stubEnv('CLOUDINARY_API_KEY', 'test-key');
+    vi.stubEnv('CLOUDINARY_API_SECRET', 'test-secret');
+    mockCloudinaryUploadResults([undefined]);
+
+    const destroy = vi.spyOn(cloudinary.uploader, 'destroy')
+      .mockResolvedValue({ result: 'ok' });
+    const connection = {
+      beginTransaction: vi.fn(),
+      commit: vi.fn(),
+      rollback: vi.fn(),
+      release: vi.fn(),
+      execute: vi.fn(async sql => {
+        if (sql.includes('INSERT INTO reports')) return [{ insertId: 31 }];
+        if (sql.includes('INSERT INTO report_events')) return [{ insertId: 32 }];
+        if (sql.includes('SELECT r.id, r.category, r.title')) return [[]];
+        return [[]];
+      })
+    };
+    vi.spyOn(pool, 'getConnection').mockResolvedValueOnce(connection);
+    vi.spyOn(pool, 'execute').mockRejectedValue(new Error('response query failed'));
+    const image = await createValidImageBuffer();
+    const { createReport } = require('../src/modules/reports/reportService.js');
+    const { uploadAndPersist } = require('../src/modules/media/uploadWorkflow.js');
+
+    await expect(uploadAndPersist([{ buffer: image }], assets => createReport({
+      userId: 7,
+      category: 'Pothole',
+      title: 'Broken road surface',
+      description: 'A deep pothole on the road',
+      latitude: 12.95,
+      longitude: 77.59
+    }, assets))).rejects.toThrow('response query failed');
+
+    expect(connection.commit).toHaveBeenCalledOnce();
+    expect(connection.rollback).not.toHaveBeenCalled();
+    expect(destroy).not.toHaveBeenCalled();
+  });
+
+  it('does not delete observation assets when the post-commit response query fails', async () => {
+    vi.stubEnv('CLOUDINARY_CLOUD_NAME', 'test-cloud');
+    vi.stubEnv('CLOUDINARY_API_KEY', 'test-key');
+    vi.stubEnv('CLOUDINARY_API_SECRET', 'test-secret');
+    mockCloudinaryUploadResults([undefined]);
+
+    const destroy = vi.spyOn(cloudinary.uploader, 'destroy')
+      .mockResolvedValue({ result: 'ok' });
+    const connection = {
+      beginTransaction: vi.fn(),
+      commit: vi.fn(),
+      rollback: vi.fn(),
+      release: vi.fn(),
+      execute: vi.fn(async sql => {
+        if (sql.includes('FROM reports WHERE id = ?')) {
+          return [[{ id: 8, status: 'reported', confirmed_fixed_at: null }]];
+        }
+        if (sql.includes('INSERT INTO report_events')) return [{ insertId: 61 }];
+        return [[]];
+      })
+    };
+    vi.spyOn(pool, 'getConnection').mockResolvedValueOnce(connection);
+    vi.spyOn(pool, 'execute').mockRejectedValue(new Error('observation response query failed'));
+    const image = await createValidImageBuffer();
+    const { recordObservation } = require('../src/modules/events/observationService.js');
+    const { uploadAndPersist } = require('../src/modules/media/uploadWorkflow.js');
+
+    await expect(uploadAndPersist([{ buffer: image }], assets => recordObservation({
+      reportId: 8,
+      userId: 7,
+      action: 'photo_update'
+    }, assets))).rejects.toThrow('observation response query failed');
+
+    expect(connection.commit).toHaveBeenCalledOnce();
+    expect(connection.rollback).not.toHaveBeenCalled();
+    expect(destroy).not.toHaveBeenCalled();
+  });
+
+  it('does not delete report assets if connection release fails after commit', async () => {
+    vi.stubEnv('CLOUDINARY_CLOUD_NAME', 'test-cloud');
+    vi.stubEnv('CLOUDINARY_API_KEY', 'test-key');
+    vi.stubEnv('CLOUDINARY_API_SECRET', 'test-secret');
+    mockCloudinaryUploadResults([undefined]);
+
+    const connection = {
+      beginTransaction: vi.fn(),
+      commit: vi.fn(),
+      rollback: vi.fn(),
+      release: vi.fn(() => { throw new Error('release failed'); }),
+      execute: vi.fn(async sql => {
+        if (sql.includes('INSERT INTO reports')) return [{ insertId: 51 }];
+        if (sql.includes('INSERT INTO report_events')) return [{ insertId: 52 }];
+        return [[]];
+      })
+    };
+    vi.spyOn(pool, 'getConnection').mockResolvedValueOnce(connection);
+    const destroy = vi.spyOn(cloudinary.uploader, 'destroy')
+      .mockResolvedValue({ result: 'ok' });
+    const image = await createValidImageBuffer();
+    const { createReport } = require('../src/modules/reports/reportService.js');
+    const { uploadAndPersist } = require('../src/modules/media/uploadWorkflow.js');
+
+    await expect(uploadAndPersist([{ buffer: image }], assets => createReport({
+      userId: 7,
+      category: 'Pothole',
+      title: 'Broken road surface',
+      description: 'A deep pothole on the road',
+      latitude: 12.95,
+      longitude: 77.59
+    }, assets))).rejects.toMatchObject({ mediaPersisted: true });
+
+    expect(connection.commit).toHaveBeenCalledOnce();
+    expect(destroy).not.toHaveBeenCalled();
+  });
+
+  it('preserves a report database error when rollback fails and cleans up its asset', async () => {
+    vi.stubEnv('CLOUDINARY_CLOUD_NAME', 'test-cloud');
+    vi.stubEnv('CLOUDINARY_API_KEY', 'test-key');
+    vi.stubEnv('CLOUDINARY_API_SECRET', 'test-secret');
+    mockCloudinaryUploadResults([undefined]);
+
+    const originalError = Object.assign(new Error('report media insert failed'), {
+      code: 'ER_REPORT_INSERT'
+    });
+    const rollbackError = Object.assign(new Error('rollback failed'), {
+      code: 'ER_ROLLBACK'
+    });
+    const connection = {
+      beginTransaction: vi.fn(),
+      commit: vi.fn(),
+      rollback: vi.fn().mockRejectedValue(rollbackError),
+      release: vi.fn(),
+      destroy: vi.fn(),
+      execute: vi.fn(async sql => {
+        if (sql.includes('INSERT INTO reports')) return [{ insertId: 41 }];
+        if (sql.includes('INSERT INTO report_events')) return [{ insertId: 42 }];
+        if (sql.includes('INSERT INTO report_media')) throw originalError;
+        return [[]];
+      })
+    };
+    vi.spyOn(pool, 'getConnection').mockResolvedValueOnce(connection);
+    const destroy = vi.spyOn(cloudinary.uploader, 'destroy')
+      .mockResolvedValue({ result: 'ok' });
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const image = await createValidImageBuffer();
+    const { createReport } = require('../src/modules/reports/reportService.js');
+    const { uploadAndPersist } = require('../src/modules/media/uploadWorkflow.js');
+
+    await expect(uploadAndPersist([{ buffer: image }], assets => createReport({
+      userId: 7,
+      category: 'Pothole',
+      title: 'Broken road surface',
+      description: 'A deep pothole on the road',
+      latitude: 12.95,
+      longitude: 77.59
+    }, assets))).rejects.toBe(originalError);
+
+    expect(connection.rollback).toHaveBeenCalledOnce();
+    expect(connection.release).not.toHaveBeenCalled();
+    expect(connection.destroy).toHaveBeenCalledOnce();
+    expect(destroy).toHaveBeenCalledTimes(1);
+    expect(log).toHaveBeenCalledWith(JSON.stringify({
+      level: 'error',
+      event: 'report_transaction_rollback_failed',
+      code: 'ER_ROLLBACK'
+    }));
+    expect(log.mock.calls[0][0]).not.toContain('rollback failed');
+  });
+
+  it('preserves an observation database error when rollback fails and cleans up its asset', async () => {
+    vi.stubEnv('CLOUDINARY_CLOUD_NAME', 'test-cloud');
+    vi.stubEnv('CLOUDINARY_API_KEY', 'test-key');
+    vi.stubEnv('CLOUDINARY_API_SECRET', 'test-secret');
+    mockCloudinaryUploadResults([undefined]);
+
+    const originalError = Object.assign(new Error('observation media insert failed'), {
+      code: 'ER_OBSERVATION_INSERT'
+    });
+    const connection = {
+      beginTransaction: vi.fn(),
+      commit: vi.fn(),
+      rollback: vi.fn().mockRejectedValue(new Error('rollback failed')),
+      release: vi.fn(),
+      destroy: vi.fn(),
+      execute: vi.fn(async sql => {
+        if (sql.includes('FROM reports WHERE id = ?')) {
+          return [[{ id: 8, status: 'reported', confirmed_fixed_at: null }]];
+        }
+        if (sql.includes('INSERT INTO report_events')) return [{ insertId: 43 }];
+        if (sql.includes('INSERT INTO report_media')) throw originalError;
+        return [[]];
+      })
+    };
+    vi.spyOn(pool, 'getConnection').mockResolvedValueOnce(connection);
+    const destroy = vi.spyOn(cloudinary.uploader, 'destroy')
+      .mockResolvedValue({ result: 'ok' });
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const image = await createValidImageBuffer();
+    const { recordObservation } = require('../src/modules/events/observationService.js');
+    const { uploadAndPersist } = require('../src/modules/media/uploadWorkflow.js');
+
+    await expect(uploadAndPersist([{ buffer: image }], assets => recordObservation({
+      reportId: 8,
+      userId: 7,
+      action: 'photo_update'
+    }, assets))).rejects.toBe(originalError);
+
+    expect(connection.rollback).toHaveBeenCalledOnce();
+    expect(connection.release).not.toHaveBeenCalled();
+    expect(connection.destroy).toHaveBeenCalledOnce();
+    expect(destroy).toHaveBeenCalledTimes(1);
+    expect(log).toHaveBeenCalledWith(JSON.stringify({
+      level: 'error',
+      event: 'observation_transaction_rollback_failed',
+      code: undefined
+    }));
+  });
+
   it('maps Multer file-size errors to HTTP 400', async () => {
     const { errorHandler } = await import('../src/middleware/error.js');
     const req = { requestId: 'test-upload-request', method: 'POST', route: { path: '/reports' } };
@@ -198,6 +645,139 @@ describe('CivicTrace focused backend tests', () => {
     expect(report.status).toBe('repair_claimed');
     expect(report.observations.appears_fixed).toBe(1);
     expect(report.my_observation.type).toBe('appears_fixed');
+  });
+
+  it('stores Cloudinary URLs and public IDs when creating a report', async () => {
+    const mediaInsert = vi.fn();
+    const mockConn = {
+      beginTransaction: vi.fn(),
+      commit: vi.fn(),
+      rollback: vi.fn(),
+      release: vi.fn(),
+      execute: vi.fn(async sql => {
+        if (sql.includes('INSERT INTO reports')) return [{ insertId: 17 }];
+        if (sql.includes('INSERT INTO report_events')) return [{ insertId: 18 }];
+        if (sql.includes('INSERT INTO report_media')) {
+          mediaInsert(sql);
+          return [{ insertId: 19 }];
+        }
+        return [[]];
+      })
+    };
+    vi.spyOn(pool, 'getConnection').mockResolvedValueOnce(mockConn);
+    vi.spyOn(pool, 'execute').mockImplementation(async sql => {
+      if (sql.includes('FROM reports r JOIN users u')) {
+        return [[{
+          id: 17,
+          domain: 'civic',
+          user_id: 7,
+          category: 'Pothole',
+          title: 'Broken road surface',
+          description: 'A deep pothole on the road',
+          latitude: 12.95,
+          longitude: 77.59,
+          status: 'reported',
+          confirmed_fixed_at: null,
+          archived_at: null,
+          is_demo: 0,
+          created_at: new Date(),
+          updated_at: new Date(),
+          reporter_name: 'Alice'
+        }]];
+      }
+      if (sql.includes('FROM report_media WHERE report_id')) {
+        return [[{
+          id: 19,
+          event_id: 18,
+          image_url: 'https://res.cloudinary.com/test/image/upload/photo.webp',
+          created_at: new Date()
+        }]];
+      }
+      return [[]];
+    });
+
+    const { createReport } = require('../src/modules/reports/reportService.js');
+    await createReport({
+      userId: 7,
+      category: 'Pothole',
+      title: 'Broken road surface',
+      description: 'A deep pothole on the road',
+      latitude: 12.95,
+      longitude: 77.59
+    }, [{
+      url: 'https://res.cloudinary.com/test/image/upload/photo.webp',
+      publicId: 'civictrace/photo'
+    }]);
+
+    expect(mediaInsert).toHaveBeenCalledWith(
+      expect.stringContaining('(report_id, event_id, image_url, public_id)')
+    );
+    expect(mockConn.execute).toHaveBeenCalledWith(
+      expect.stringContaining('(report_id, event_id, image_url, public_id)'),
+      [17, 18, 'https://res.cloudinary.com/test/image/upload/photo.webp', 'civictrace/photo']
+    );
+  });
+
+  it('stores Cloudinary URLs and public IDs for observation photo updates', async () => {
+    const mediaInsert = vi.fn();
+    const mockConn = {
+      beginTransaction: vi.fn(),
+      commit: vi.fn(),
+      rollback: vi.fn(),
+      release: vi.fn(),
+      execute: vi.fn(async sql => {
+        if (sql.includes('FROM reports WHERE id = ?')) {
+          return [[{ id: 1, status: 'reported', confirmed_fixed_at: null }]];
+        }
+        if (sql.includes('INSERT INTO report_events')) return [{ insertId: 20 }];
+        if (sql.includes('INSERT INTO report_media')) {
+          mediaInsert(sql);
+          return [{ insertId: 21 }];
+        }
+        return [[]];
+      })
+    };
+    vi.spyOn(pool, 'getConnection').mockResolvedValueOnce(mockConn);
+    vi.spyOn(pool, 'execute').mockImplementation(async sql => {
+      if (sql.includes('FROM reports r JOIN users u')) {
+        return [[{
+          id: 1,
+          domain: 'civic',
+          user_id: 7,
+          category: 'Pothole',
+          title: 'Road damage',
+          description: 'A pothole on the road',
+          latitude: 12.95,
+          longitude: 77.59,
+          status: 'reported',
+          confirmed_fixed_at: null,
+          archived_at: null,
+          is_demo: 0,
+          created_at: new Date(),
+          updated_at: new Date(),
+          reporter_name: 'Alice'
+        }]];
+      }
+      return [[]];
+    });
+
+    const { recordObservation } = require('../src/modules/events/observationService.js');
+    await recordObservation({
+      reportId: 1,
+      userId: 7,
+      action: 'photo_update'
+    }, [{
+      url: 'https://res.cloudinary.com/test/image/upload/update.webp',
+      publicId: 'civictrace/update'
+    }]);
+
+    expect(mediaInsert).toHaveBeenCalledWith(
+      expect.stringContaining('(report_id, event_id, image_url, public_id)')
+    );
+    expect(mockConn.execute).toHaveBeenCalledWith(
+      expect.stringContaining('(report_id, event_id, image_url, public_id)'),
+      [1, 20, 'https://res.cloudinary.com/test/image/upload/update.webp', 'civictrace/update']
+    );
   });
 
   it('promotes to community_confirmed_fixed only when threshold is met without still_there', async () => {
@@ -485,6 +1065,27 @@ describe('CivicTrace focused backend tests', () => {
       expect(position).toBeGreaterThan(previousPosition);
       previousPosition = position;
     }
+  });
+
+  it('adds a nullable, definition-checked Cloudinary public ID column', async () => {
+    const fs = require('fs/promises');
+    const path = require('path');
+    const migration = await fs.readFile(
+      path.resolve(process.cwd(), 'backend/migrations/004_cloudinary_media_public_id.sql'),
+      'utf8'
+    );
+
+    expect(migration).toContain(
+      'ADD COLUMN IF NOT EXISTS public_id VARCHAR(255) NULL AFTER image_url'
+    );
+    expect(migration).toContain("AND column_name = 'public_id'");
+    expect(migration).toContain("WHEN @public_id_matches = 1 THEN 'SELECT 1'");
+    expect(migration).toContain(
+      'SELECT * FROM civictrace_schema_mismatch_report_media_public_id_expected_varchar_255_null'
+    );
+    expect(migration).not.toContain(
+      'ALTER TABLE report_media ADD COLUMN public_id VARCHAR(255) NULL AFTER image_url'
+    );
   });
 
   it('configures MySQLStore session-store and its underlying pool with TLS when DB_SSL=true and omits it when false or unset', async () => {

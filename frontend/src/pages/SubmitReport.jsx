@@ -6,7 +6,7 @@ import { api } from '../services/api';
 import { REPORT_CATEGORIES, formatCoordinates } from '../utils/reports';
 
 const DEFAULT_CENTER = [12.952, 77.59];
-const MAX_FILE_BYTES = 8 * 1024 * 1024;
+const MAX_FILE_BYTES = 5 * 1024 * 1024;
 const ALLOWED_MIME = ['image/jpeg', 'image/png', 'image/webp'];
 
 export default function SubmitReport() {
@@ -73,7 +73,7 @@ export default function SubmitReport() {
         continue;
       }
       if (file.size > MAX_FILE_BYTES) {
-        setFileError('Each photograph must be 8 MB or smaller.');
+        setFileError('Each photograph must be 5 MB or smaller.');
         continue;
       }
       valid.push(file);
@@ -220,7 +220,7 @@ export default function SubmitReport() {
             <span className="text-xs text-slate-400">{files.length}/5 selected</span>
           </div>
           <p className="mt-1 text-sm text-slate-400">
-            Add 1–5 JPEG, PNG, or WebP images (maximum 8 MB each).
+            Add 1–5 JPEG, PNG, or WebP images (maximum 5 MB each).
           </p>
 
           <label className="mt-4 grid cursor-pointer place-items-center rounded-2xl border border-dashed border-white/20 bg-[#0d1117]/60 p-7 text-center text-slate-400 transition hover:border-[#e79f43]/60 hover:text-slate-200">

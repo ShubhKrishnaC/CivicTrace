@@ -1,10 +1,12 @@
 const multer = require('multer');
-const path = require('path');
 const crypto = require('crypto');
+
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const MAX_IMAGE_FILES = 5;
 
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 8 * 1024 * 1024, files: 5 },
+  limits: { fileSize: MAX_IMAGE_BYTES, files: MAX_IMAGE_FILES },
   fileFilter: (req, file, cb) => cb(null, true)
 });
 
@@ -21,4 +23,4 @@ async function processImage(buffer) {
   return { filename, processed };
 }
 
-module.exports = { upload, processImage };
+module.exports = { upload, processImage, MAX_IMAGE_BYTES };

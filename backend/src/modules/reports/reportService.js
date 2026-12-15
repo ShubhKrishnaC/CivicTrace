@@ -16,8 +16,23 @@ function getConfiguredThreshold() {
   return { minConfirmations, minPercent };
 }
 
+function logTransactionCleanupFailure(event, error) {
+  const code = typeof error?.code === 'string' && /^[A-Za-z0-9_]+$/.test(error.code)
+    ? error.code
+    : undefined;
+  console.error(JSON.stringify({
+    level: 'error',
+    event,
+    code
+  }));
+}
+
 async function createReport({ userId, domain = 'civic', category, title, description, latitude, longitude }, files) {
   const connection = await pool.getConnection();
+  let committed = false;
+  let reportId;
+  let operationError;
+  let destroyConnection = false;
   try {
     await connection.beginTransaction();
     const [result] = await connection.execute(
@@ -25,7 +40,7 @@ async function createReport({ userId, domain = 'civic', category, title, descrip
        VALUES (?, ?, ?, ?, ?, ?, ?, 'reported')`,
       [domain, userId, category, title, description, latitude, longitude]
     );
-    const reportId = result.insertId;
+    reportId = result.insertId;
     const [eventResult] = await connection.execute(
       'INSERT INTO report_events (report_id, actor_id, event_type, note) VALUES (?, ?, ?, ?)',
       [reportId, userId, 'reported', 'Report submitted']
@@ -33,8 +48,8 @@ async function createReport({ userId, domain = 'civic', category, title, descrip
     const eventId = eventResult.insertId;
     for (const file of files) {
       await connection.execute(
-        'INSERT INTO report_media (report_id, event_id, image_url) VALUES (?, ?, ?)',
-        [reportId, eventId, file.url]
+        'INSERT INTO report_media (report_id, event_id, image_url, public_id) VALUES (?, ?, ?, ?)',
+        [reportId, eventId, file.url, file.publicId]
       );
     }
 
@@ -48,12 +63,41 @@ async function createReport({ userId, domain = 'civic', category, title, descrip
     });
 
     await connection.commit();
-    return getReport(reportId, userId);
+    committed = true;
   } catch (err) {
-    await connection.rollback();
+    operationError = err;
+    if (!committed) {
+      try {
+        await connection.rollback();
+      } catch (rollbackError) {
+        destroyConnection = true;
+        logTransactionCleanupFailure('report_transaction_rollback_failed', rollbackError);
+      }
+    }
+  }
+  try {
+    if (destroyConnection) connection.destroy();
+    else connection.release();
+  } catch (cleanupError) {
+    if (!operationError) operationError = cleanupError;
+    else {
+      logTransactionCleanupFailure(
+        destroyConnection
+          ? 'report_connection_destroy_failed'
+          : 'report_connection_release_failed',
+        cleanupError
+      );
+    }
+  }
+  if (operationError) {
+    if (committed) operationError.mediaPersisted = true;
+    throw operationError;
+  }
+  try {
+    return await getReport(reportId, userId);
+  } catch (err) {
+    err.mediaPersisted = true;
     throw err;
-  } finally {
-    connection.release();
   }
 }
 
